@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Yandex Music Ext
 // @namespace    yandex-music-ext
-// @version      1.0.0
+// @version      1.0.1
 // @description  Скачивание музыки с Яндекс Музыки (MP3 + ID3-теги): кнопка в плеере (нижнем и Vibe), скачивание плейлиста/альбома целиком и отдельных треков из списка
 // @author       Deito
 // @match        https://music.yandex.ru/*
@@ -19,10 +19,14 @@
 // @connect      api.music.yandex.kz
 // @connect      api.music.yandex.by
 // @connect      api.music.yandex.uz
-// @connect      *.strm.yandex.net
-// @connect      *.strm.yandex.ru
+// @connect      music.yandex.ru
+// @connect      strm.yandex.net
+// @connect      strm.yandex.ru
+// @connect      yandex.net
+// @connect      yandex.ru
 // @connect      music-avatars.music.yandex.net
 // @connect      avatars.yandex.net
+// @connect      *
 // @noframes
 // @run-at       document-start
 // @homepageURL  https://github.com/r35p3ct/YandexMusic-ext
@@ -219,8 +223,18 @@
                                 finish(reject, new Error('Не удалось разобрать ответ сервера: ' + (e.message || e)));
                             }
                         },
-                        onerror: () => finish(reject, new Error('Сетевая ошибка при запросе к ' + url)),
-                        ontimeout: () => finish(reject, new Error('Таймаут запроса (' + Math.round(timeout / 1000) + ' с)')),
+                        onerror: () => {
+                            let host = String(url);
+                            try { host = new URL(url).host; } catch (e) { /* ignore */ }
+                            const e = new Error('Сетевая ошибка или доступ к ' + host + ' не разрешён в менеджере скриптов (разрешите домен в Tampermonkey/Violentmonkey)');
+                            e.networkError = true;
+                            finish(reject, e);
+                        },
+                        ontimeout: () => {
+                            const e = new Error('Таймаут запроса (' + Math.round(timeout / 1000) + ' с)');
+                            e.networkError = true;
+                            finish(reject, e);
+                        },
                         onabort: () => finish(reject, makeAbortError()),
                         onprogress: (e) => notifyProgress(e.loaded, e.lengthComputable ? e.total : 0)
                     });
@@ -599,6 +613,7 @@
     async function loadCover(coverUri, registerTask) {
         const url = normalizeCoverUrl(coverUri);
         if (!url) return null;
+        let blob = null;
         try {
             const task = httpRequest({
                 method: 'GET',
@@ -607,7 +622,15 @@
                 timeout: 8000,
                 anonymous: true
             });
-            const blob = await runTrackedTask(task, registerTask);
+            blob = await runTrackedTask(task, registerTask);
+        } catch (e1) {
+            try {
+                blob = await runTrackedTask(fetchBlobFallbackTask(url, null), null);
+            } catch (e2) {
+                return null;
+            }
+        }
+        try {
             if (!blob || !blob.size) return null;
             const head = new Uint8Array(await blob.slice(0, 8).arrayBuffer());
             let mime = 'image/jpeg';
@@ -780,6 +803,63 @@
         setTimeout(() => { try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ } }, 120000);
     }
 
+    // Запасной вариант: сохранение файла по прямой ссылке через менеджер скриптов (или ссылкой-якорем)
+    function saveDirectUrlFile(audioUrl, relativePath) {
+        const openViaAnchor = () => {
+            const a = document.createElement('a');
+            a.href = audioUrl;
+            a.download = relativePath;
+            a.rel = 'noopener';
+            a.target = '_blank';
+            (document.body || document.documentElement).appendChild(a);
+            a.click();
+            a.remove();
+        };
+        if (typeof GM_download === 'function') {
+            try {
+                const res = GM_download({
+                    url: audioUrl,
+                    name: relativePath,
+                    saveAs: false,
+                    conflictAction: 'uniquify',
+                    onerror: openViaAnchor
+                });
+                if (res && typeof res.catch === 'function') res.catch(openViaAnchor);
+                return;
+            } catch (e) { /* fallback ниже */ }
+        }
+        openViaAnchor();
+    }
+
+    // Запасной вариант загрузки аудио через fetch (в контексте страницы, чтобы Origin был music.yandex.ru)
+    function fetchBlobFallbackTask(url, onProgress) {
+        const controller = new AbortController();
+        const f = (typeof unsafeWindow !== 'undefined' && unsafeWindow && typeof unsafeWindow.fetch === 'function')
+            ? unsafeWindow.fetch.bind(unsafeWindow)
+            : fetch.bind(window);
+        const promise = (async () => {
+            const r = await f(url, { method: 'GET', credentials: 'omit', signal: controller.signal });
+            if (!r.ok) throw makeHttpError(r.status);
+            if (onProgress && r.body && typeof r.body.getReader === 'function') {
+                const reader = r.body.getReader();
+                const total = Number(r.headers.get('content-length')) || 0;
+                const chunks = [];
+                let loaded = 0;
+                for (;;) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    chunks.push(value);
+                    loaded += value.byteLength;
+                    try { onProgress(loaded, total); } catch (e) { /* ignore */ }
+                }
+                return new Blob(chunks);
+            }
+            return await r.blob();
+        })();
+        promise.catch(() => {});
+        return { promise, abort: () => controller.abort() };
+    }
+
     async function downloadOneTrack({
         track,
         index = null,
@@ -803,18 +883,49 @@
         // Обложка, полные метаданные (в richTracks/fiber иногда не хватает части артистов) и аудио качаются параллельно
         const coverPromise = loadCover(track.coverUri, registerTask).catch(() => null);
         const metaPromise = getCachedTrackMeta(track.id).catch(() => null);
-        const audioBlob = await runTrackedTask(httpRequest({
-            method: 'GET',
-            url: chosen.downloadInfoUrl,
-            responseType: 'blob',
-            timeout: 180000,
-            anonymous: true,
-            onprogress: (loaded, size) => {
-                onProgress('audio', size ? Math.min(1, loaded / size) : 0);
+        const progressCb = (loaded, size) => {
+            onProgress('audio', size ? Math.min(1, loaded / size) : 0);
+        };
+
+        let audioBlob = null;
+        let directDownloadOnly = false;
+        try {
+            audioBlob = await runTrackedTask(httpRequest({
+                method: 'GET',
+                url: chosen.downloadInfoUrl,
+                responseType: 'blob',
+                timeout: 180000,
+                anonymous: true,
+                onprogress: progressCb
+            }), registerTask);
+        } catch (err1) {
+            if (cancelled() || (err1 && err1.name === 'AbortError')) throw makeAbortError();
+            try {
+                audioBlob = await runTrackedTask(fetchBlobFallbackTask(chosen.downloadInfoUrl, progressCb), registerTask);
+            } catch (err2) {
+                if (cancelled() || (err2 && err2.name === 'AbortError')) throw makeAbortError();
+                directDownloadOnly = true;
             }
-        }), registerTask);
+        }
 
         if (cancelled()) throw makeAbortError();
+
+        if (directDownloadOnly) {
+            // Прямая загрузка файла менеджером скриптов с CDN — не требует получения байтов в JS (без вшивания ID3)
+            const meta = await metaPromise.catch(() => null);
+            const fullTrack = mergeTrackMeta(track, meta);
+            const relativePath = buildFilename(fullTrack, index, total, collectionTitle, Boolean(chosen.preview));
+            onProgress('save', 1);
+            saveDirectUrlFile(chosen.downloadInfoUrl, relativePath);
+            return {
+                status: 'ok',
+                preview: Boolean(chosen.preview),
+                bitrate: chosen.bitrateInKbps,
+                filename: relativePath,
+                directNoTags: true
+            };
+        }
+
         if (!audioBlob || audioBlob.size < 4096) {
             throw new Error('Сервер вернул не аудиофайл');
         }
@@ -1251,11 +1362,19 @@
                 }
             });
             setIconButtonState(btn, 'ok', 2500);
-            showToast(
-                `Сохранено: ${r.filename} (${r.bitrate || '?'} kbps${r.preview ? ', только фрагмент!' : ''})`,
-                r.preview ? 'warn' : 'ok',
-                6000
-            );
+            if (r.directNoTags) {
+                showToast(
+                    `Сохранено: ${r.filename} (${r.bitrate || '?'} kbps, прямой ссылкой без ID3 — чтобы вшивать теги, разрешите домен CDN в Tampermonkey)`,
+                    'warn',
+                    9000
+                );
+            } else {
+                showToast(
+                    `Сохранено: ${r.filename} (${r.bitrate || '?'} kbps${r.preview ? ', только фрагмент!' : ''})`,
+                    r.preview ? 'warn' : 'ok',
+                    6000
+                );
+            }
         } catch (err) {
             setIconButtonState(btn, 'err', 3000);
             if (!err || err.name !== 'AbortError') {
@@ -1755,6 +1874,10 @@
                         item.status = 'ok';
                         item.progress = 1;
                         item.filename = r.filename;
+                        if (r.directNoTags) {
+                            item.reason = 'прямая ссылка (без ID3)';
+                            q.directNoTags = true;
+                        }
                     }
                 } catch (err) {
                     if (q.cancelled || (err && err.name === 'AbortError')) {
@@ -1793,8 +1916,9 @@
             if (c.skipped) parts.push(`пропущено превью: ${c.skipped}`);
             if (c.failed) parts.push(`ошибок: ${c.failed}`);
             if (c.cancelled) parts.push(`отменено: ${c.cancelled}`);
-            const type = (c.failed > 0 || q.cancelled || c.skipped > 0) ? 'warn' : 'ok';
-            showToast(parts.join(' · '), type, 7000);
+            if (q.directNoTags) parts.push('часть файлов — прямой ссылкой без ID3 (разрешите домены CDN в менеджере скриптов)');
+            const type = (c.failed > 0 || q.cancelled || c.skipped > 0 || q.directNoTags) ? 'warn' : 'ok';
+            showToast(parts.join(' · '), type, 9000);
         }
     }
 

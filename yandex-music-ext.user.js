@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Yandex Music Ext
 // @namespace    yandex-music-ext
-// @version      1.0.1
+// @version      1.0.2
 // @description  Скачивание музыки с Яндекс Музыки (MP3 + ID3-теги): кнопка в плеере (нижнем и Vibe), скачивание плейлиста/альбома целиком и отдельных треков из списка
 // @author       Deito
 // @match        https://music.yandex.ru/*
@@ -44,7 +44,7 @@
     // =====================================================================
     // Константы и иконки
     // =====================================================================
-    const VERSION = '1.0.0';
+    const VERSION = '1.0.2';
     const TLD = (location.hostname.replace(/^music\.yandex\./, '') || 'ru');
     const API_BASE = 'https://api.music.yandex.' + TLD;
     const SIGN_SECRET = '7tvSmFbyf5hJnIHhCimDDD';
@@ -548,7 +548,10 @@
         try {
             if (!source) throw new Error('Неизвестная коллекция');
             if (source.type === 'playlist') {
-                const res = await fetchPagedPlaylist(`${API_BASE}/playlist/${encodeURIComponent(source.uuid)}`);
+                const mPair = String(source.uuid).match(/^(\d+):(\d+)$/);
+                const res = mPair
+                    ? await fetchPagedPlaylist(`${API_BASE}/users/${mPair[1]}/playlists/${mPair[2]}`)
+                    : await fetchPagedPlaylist(`${API_BASE}/playlist/${encodeURIComponent(source.uuid)}`);
                 if (!res.title) {
                     const h1 = document.querySelector('main h1');
                     if (h1 && h1.textContent.trim()) res.title = h1.textContent.trim();
@@ -1549,6 +1552,249 @@
     }
 
     // =====================================================================
+    // Пункт скачивания в штатном контекстном меню «…» (плейлист, альбом, трек)
+    // =====================================================================
+    let pendingMenuTarget = null;
+    let pendingMenuTargetAt = 0;
+    let pendingMenuTriggerEl = null;
+
+    function isContextMenuTriggerButton(btn) {
+        if (!btn || btn.hasAttribute('data-ym-ext') || btn.hasAttribute('data-ym-menu-dl')) return false;
+        const hp = btn.getAttribute('aria-haspopup') || '';
+        if (hp === 'menu' || hp === 'dialog') return true;
+        if (/_rootMenu_/.test(String(btn.className || ''))) return true;
+        return /^(Context menu|Контекстное меню)$/i.test(btn.getAttribute('aria-label') || '');
+    }
+
+    function pureAlbumIdFromHref(href) {
+        try {
+            const pn = new URL(href, location.origin).pathname;
+            const m = pn.match(/^\/album\/([^/]+)\/?$/);
+            return m ? decodeURIComponent(m[1]) : '';
+        } catch (e) { return ''; }
+    }
+
+    function playlistSourceFromHref(href) {
+        try {
+            const pn = new URL(href, location.origin).pathname;
+            let m = pn.match(/^\/playlists\/([^/]+)\/?$/);
+            if (m) {
+                const uuid = decodeURIComponent(m[1]);
+                return { type: 'playlist', uuid, key: 'playlist:' + uuid, label: 'плейлист' };
+            }
+            m = pn.match(/^\/users\/([^/]+)\/playlists\/([^/]+)\/?$/);
+            if (m) {
+                const userId = decodeURIComponent(m[1]);
+                const kind = decodeURIComponent(m[2]);
+                return { type: 'userPlaylist', userId, kind, key: 'userPlaylist:' + userId + ':' + kind, label: 'плейлист' };
+            }
+        } catch (e) { /* ignore */ }
+        return null;
+    }
+
+    // Быстрый поиск URL/объекта плейлиста или альбома в собственных пропсах строки/карточки
+    // (не поднимаемся выше maxLevels, чтобы не зацепить общий стор соседних элементов списка)
+    function findCollectionSourceFromProps(el, maxLevels) {
+        if (!el || !el.querySelector && !el.closest) return null;
+        try {
+            const key = Object.keys(el).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+            if (!key) return null;
+            let f = el[key];
+            for (let level = 0; f && level < (maxLevels || 7); level++, f = f.return) {
+                const p = f.memoizedProps;
+                if (!p || typeof p !== 'object') continue;
+                if (typeof p.entityUrl === 'string' && p.entityUrl) {
+                    const ps = playlistSourceFromHref(p.entityUrl);
+                    if (ps) return ps;
+                    const aid = pureAlbumIdFromHref(p.entityUrl);
+                    if (aid) return { type: 'album', albumId: aid, key: 'album:' + aid, label: 'альбом' };
+                }
+                const pl = p.playlist;
+                if (pl && typeof pl === 'object') {
+                    const uuid = pl.uuid || pl.playlistUuid;
+                    if (uuid && typeof uuid === 'string' && uuid.indexOf('-') !== -1) {
+                        return { type: 'playlist', uuid, key: 'playlist:' + uuid, label: 'плейлист' };
+                    }
+                    if (pl.uid != null && pl.kind != null) {
+                        return { type: 'userPlaylist', userId: String(pl.uid), kind: String(pl.kind), key: 'userPlaylist:' + pl.uid + ':' + pl.kind, label: 'плейлист' };
+                    }
+                }
+                if (p.album && typeof p.album === 'object' && p.album.id != null && (p.album.title || p.album.name)) {
+                    const aid = String(p.album.id);
+                    return { type: 'album', albumId: aid, key: 'album:' + aid, label: 'альбом' };
+                }
+            }
+        } catch (e) { /* ignore */ }
+        return null;
+    }
+
+    function sourceToMenuLabel(src) {
+        return src.type === 'album' ? 'Скачать альбом' : 'Скачать плейлист';
+    }
+
+    // Вызывается в момент клика по «…» — пока DOM точно соответствует этому элементу
+    function resolveMenuContextTarget(trigger) {
+        if (!trigger) return null;
+
+        // 1. Кнопка «…» в шапке открытого плейлиста / альбома
+        if (trigger.closest('main') && (trigger.closest('div[class*="mainControls"]') || trigger.closest('div[class*="PageHeader"]'))) {
+            const src = getCollectionSource();
+            if (src) return { kind: 'collection', source: src, label: sourceToMenuLabel(src) };
+        }
+
+        // 2. Строка трека
+        const trackBox = trigger.closest('[class*="CommonTrack_root"]');
+        if (trackBox) return { kind: 'track', el: trackBox, label: 'Скачать трек' };
+
+        // 3. Кнопка «…» в плеере (нижнем или Vibe)
+        const bar = trigger.closest(PLAYER_SELECTOR);
+        if (bar) return { kind: 'track', el: bar, label: 'Скачать трек' };
+
+        // 4. Строка списка (закреплённые плейлисты в сайдбаре, списки плейлистов): строго внутри своего listitem
+        const listItem = trigger.closest('[role="listitem"], li');
+        if (listItem && listItem.tagName !== 'MAIN') {
+            const plA = listItem.querySelector('a[href*="/playlists/"]');
+            if (plA) {
+                const ps = playlistSourceFromHref(plA.getAttribute('href') || '');
+                if (ps) return { kind: 'collection', source: ps, label: sourceToMenuLabel(ps) };
+            }
+            const propSrc = findCollectionSourceFromProps(listItem, 8);
+            if (propSrc) return { kind: 'collection', source: propSrc, label: sourceToMenuLabel(propSrc) };
+            // listitem принадлежит сущности (например, My Vibe), которую мы не качаем как плейлист — выше не идём
+            return null;
+        }
+
+        // 5. Карточки вне listitem (гриды альбомов/плейлистов)
+        let p = trigger.parentElement;
+        for (let i = 0; i < 9 && p; i++, p = p.parentElement) {
+            if (p.tagName === 'MAIN' || p.tagName === 'BODY' || p.tagName === 'HTML') break;
+            if (p.getAttribute('role') === 'list') break;
+            if (!p.querySelectorAll) continue;
+            if (p.querySelectorAll('a').length > 12) continue; // общий контейнер списка, не карточка
+
+            const trackLinks = p.querySelectorAll('a[href*="/track/"]').length;
+            const plAnchors = Array.from(p.querySelectorAll('a[href*="/playlists/"]'));
+            const albIds = Array.from(p.querySelectorAll('a[href*="/album/"]'))
+                .map(a => pureAlbumIdFromHref(a.getAttribute('href') || ''))
+                .filter(Boolean);
+
+            if (trackLinks === 1 && plAnchors.length === 0) {
+                return { kind: 'track', el: (p.closest('[class*="CommonTrack_root"]') || p), label: 'Скачать трек' };
+            }
+            if (plAnchors.length >= 1 && plAnchors.length <= 2 && trackLinks === 0) {
+                const src = playlistSourceFromHref(plAnchors[0].getAttribute('href') || '');
+                if (src) return { kind: 'collection', source: src, label: sourceToMenuLabel(src) };
+            }
+            if (albIds.length === 1 && trackLinks === 0 && plAnchors.length === 0) {
+                const albumId = albIds[0];
+                return { kind: 'collection', source: { type: 'album', albumId, key: 'album:' + albumId, label: 'альбом' }, label: 'Скачать альбом' };
+            }
+        }
+
+        // Запасной вариант — пропсы entityUrl / playlist на предках кнопки
+        const propSrc = findCollectionSourceFromProps(trigger, 7);
+        if (propSrc) return { kind: 'collection', source: propSrc, label: sourceToMenuLabel(propSrc) };
+        return null;
+    }
+
+    function captureMenuTriggerEvent(e) {
+        try {
+            const t = e.target;
+            const btn = (t && t.closest) ? t.closest('button') : null;
+            if (!btn || !isContextMenuTriggerButton(btn)) return;
+            pendingMenuTriggerEl = btn;
+            pendingMenuTarget = resolveMenuContextTarget(btn);
+            pendingMenuTargetAt = Date.now();
+        } catch (e) { /* ignore */ }
+    }
+
+    function closeContextMenu(menu) {
+        try {
+            if (menu && menu.isConnected) {
+                menu.dispatchEvent(new KeyboardEvent('keydown', {
+                    key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true
+                }));
+            }
+        } catch (e) { /* ignore */ }
+    }
+
+    function injectMenuItems() {
+        const all = Array.from(document.querySelectorAll('[role="menu"]'));
+        let menu = null;
+        for (const m of all) {
+            if (m.querySelector('[data-ym-menu-dl]')) return; // уже есть наш пункт в этом меню
+            if (m.hasAttribute('data-ym-menu-skip')) continue;
+            const r = m.getBoundingClientRect();
+            if (r.width <= 40 || r.height <= 20) continue;
+            // Пропускаем служебные меню вроде выбора исполнителей и подменю
+            if (/ArtistsMenu/i.test(String(m.className)) || /with artists/i.test(m.getAttribute('aria-label') || '')) {
+                m.setAttribute('data-ym-menu-skip', '1');
+                continue;
+            }
+            menu = m;
+            break;
+        }
+        if (!menu) return;
+
+        // Триггер — строго кнопка, по которой был клик (чтобы никогда не подтянуть чужой плейлист)
+        let triggerEl = (pendingMenuTriggerEl && pendingMenuTriggerEl.isConnected && Date.now() - pendingMenuTargetAt < 15000)
+            ? pendingMenuTriggerEl
+            : null;
+        if (!triggerEl) {
+            const lblId = menu.getAttribute('aria-labelledby');
+            const lblEl = lblId ? document.getElementById(lblId) : null;
+            if (lblEl && lblEl.tagName === 'BUTTON') triggerEl = lblEl;
+        }
+
+        let target = null;
+        if (triggerEl) {
+            target = resolveMenuContextTarget(triggerEl)
+                || ((triggerEl === pendingMenuTriggerEl && Date.now() - pendingMenuTargetAt < 15000) ? pendingMenuTarget : null);
+        }
+        if (!target) {
+            menu.setAttribute('data-ym-menu-skip', '1');
+            return;
+        }
+
+        const content = menu.querySelector(':scope > div') || menu;
+        const directBtns = Array.from(content.children).filter(el => el.tagName === 'BUTTON' && el.getAttribute('role') === 'menuitem');
+        const tpl = directBtns.find(b => !b.hasAttribute('aria-haspopup') && b.querySelector('svg'))
+            || directBtns[0]
+            || menu.querySelector('button[role="menuitem"]');
+        if (!tpl) return;
+
+        const btn = tpl.cloneNode(true);
+        ['id', 'aria-controls', 'aria-haspopup', 'aria-expanded', 'data-nested', 'disabled', 'data-disabled', 'aria-checked', 'aria-selected'].forEach(attr => btn.removeAttribute(attr));
+        btn.classList.remove('ym-ext-spin', 'ym-ext-btn-ok', 'ym-ext-btn-err');
+        btn.setAttribute('type', 'button');
+        btn.setAttribute('role', 'menuitem');
+        btn.setAttribute('tabindex', '-1');
+        btn.setAttribute('data-ym-menu-dl', '1');
+        btn.dataset.ymExt = 'menu-btn';
+        btn.setAttribute('aria-label', target.label);
+        btn.title = target.label;
+
+        const holder = btn.querySelector('span') || btn;
+        holder.textContent = '';
+        holder.appendChild(createIconSvg(tpl.querySelector('svg'), DOWNLOAD_PATH));
+        holder.appendChild(document.createTextNode(target.label));
+
+        attachSafeEvents(btn, () => {
+            closeContextMenu(menu);
+            if (target.kind === 'collection') {
+                return startCollectionDownload(target.source, btn);
+            }
+            const scopeEl = (target.el && target.el.isConnected) ? target.el : null;
+            if (!scopeEl) throw new Error('Источник трека уже недоступен на странице — откройте меню ещё раз');
+            return handleSingleDownload(btn, () => resolveTrackFromElement(scopeEl));
+        });
+
+        // Добавляем в самый конец контейнера пунктов — безопасно для React при размонтировании меню
+        if (tpl.parentElement === content) content.appendChild(btn);
+        else (tpl.parentElement || content).appendChild(btn);
+    }
+
+    // =====================================================================
     // Панель очереди и фоновый цикл скачивания коллекций
     // =====================================================================
     let activeQueue = null;
@@ -2096,6 +2342,7 @@
             injectCollectionHeaderButton();
             if (settings.rowButtons) injectRowButtons();
             else document.querySelectorAll('[data-ym-row-dl]').forEach(b => b.remove());
+            injectMenuItems();
         } catch (e) { /* ошибки одного узла не должны ломать весь сканер */ }
     }
 
@@ -2145,13 +2392,27 @@
         resolveTrackFromElement,
         findTrackFromFiber,
         fetchCollectionTracks,
-        getLastQueue: () => lastQueue || activeQueue
+        getLastQueue: () => lastQueue || activeQueue,
+        debugMenu: () => ({
+            target: pendingMenuTarget ? { kind: pendingMenuTarget.kind, label: pendingMenuTarget.label } : null,
+            targetAgeMs: Date.now() - pendingMenuTargetAt,
+            menus: Array.from(document.querySelectorAll('[role="menu"]')).map(m => ({
+                cls: String(m.className),
+                w: Math.round(m.getBoundingClientRect().width),
+                skip: m.getAttribute('data-ym-menu-skip'),
+                hasItem: !!m.querySelector('[data-ym-menu-dl]'),
+                childTags: Array.from((m.querySelector(':scope > div') || m).children).slice(0, 5).map(c => c.tagName + '/' + c.getAttribute('role'))
+            }))
+        })
     };
 
     // Запуск
     startObserver();
     hookHistory();
     registerMenu();
+    ['pointerdown', 'click', 'contextmenu'].forEach(ev => {
+        document.addEventListener(ev, captureMenuTriggerEvent, true);
+    });
     window.addEventListener('popstate', scheduleScan);
     document.addEventListener('DOMContentLoaded', () => { ensureStyles(); scan(); }, { once: true });
     window.addEventListener('load', () => scheduleScan(), { once: true });
